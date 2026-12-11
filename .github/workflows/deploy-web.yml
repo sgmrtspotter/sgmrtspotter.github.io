@@ -1,0 +1,112 @@
+# Never redeploy the pre-RC11 web/ source over the verified production website.
+# Hourly refresh uses the current public archive and an audited private GTFS snapshot.
+name: Deploy approved MRT Spotter web release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/deploy-web.yml', 'tools/verify_distribution_assets.py', 'google*.html']
+  schedule:
+    - cron: '47 * * * *'
+    - cron: '17,32,57 * 5,6,25,26 12 *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retrieve and verify release archive and audited timetable concurrently
+        env:
+          RELEASE_TOKEN: ${{ github.token }}
+          SNAPSHOT_TOKEN: ${{ secrets.RC11_PRIVATE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p _site /tmp/mrt-snapshot
+          (
+            export GH_TOKEN="$RELEASE_TOKEN"
+            for asset in web-rc11.tar.gz checksums.sha256 version.json; do
+              curl --fail --silent --show-error --location --retry 3 "https://github.com/dannyiswandyy/Mrt-app/releases/download/latest/$asset" -o "$asset"
+            done
+            grep '  web-rc11.tar.gz$' checksums.sha256 | sha256sum --check --strict
+            python3 tools/verify_distribution_assets.py web-rc11.tar.gz
+            python3 - <<'PY'
+          import tarfile,pathlib
+          with tarfile.open("web-rc11.tar.gz") as t:
+            t.extractall("_site",filter="data")
+          page = pathlib.Path("_site/index.html").read_text()
+          assert "MRT_WEB_RELEASE=true" in page and "MRT_DEV_FEATURES=false" in page
+          PY
+          ) &
+          ARCHIVE_PID=$!
+          (
+            if [ -z "$SNAPSHOT_TOKEN" ]; then
+              echo "::notice::Private timetable access not configured; using the verified release timetable."
+              exit 0
+            fi
+            export GH_TOKEN="$SNAPSHOT_TOKEN"
+            RUN=$(gh run list --repo sgmrtspotter/mrt-dev-app --workflow monitor-lta-timetable.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            if [ -n "$RUN" ]; then
+              gh run download "$RUN" --repo sgmrtspotter/mrt-dev-app --name audited-public-timetable --dir /tmp/mrt-snapshot || echo "::warning::No newer audited snapshot; keep the released timetable."
+            fi
+          ) &
+          SNAPSHOT_PID=$!
+          wait "$ARCHIVE_PID"
+          wait "$SNAPSHOT_PID"
+      - name: Apply latest audited timetable if compatible
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib,json
+          p=pathlib.Path("/tmp/mrt-snapshot/lta-timetable.json")
+          dst=pathlib.Path("_site/data/timetable.json")
+          boot=pathlib.Path("_site/data-bootstrap.js")
+          if not p.is_file():
+              print("Retaining verified release timetable")
+              raise SystemExit(0)
+          new=json.loads(p.read_text())
+          old=json.loads(dst.read_text())
+          if not new.get("services") or not set(old.get("lines",{})) <= set(new.get("lines",{})) or new.get("feed",{}).get("built","") < old.get("feed",{}).get("built",""):
+              print("::warning::Snapshot not compatible; keeping released timetable")
+              raise SystemExit(0)
+          prefix="window.MRT_WEB_DATA="
+          raw=boot.read_text()
+          assert raw.startswith(prefix)
+          obj,end=json.JSONDecoder().raw_decode(raw[len(prefix):])
+          content=p.read_text()
+          obj["timetable"]=content
+          dst.write_text(content,encoding="utf-8")
+          boot.write_text(prefix+json.dumps(obj,ensure_ascii=True)+raw[len(prefix)+end:],encoding="utf-8")
+          print("Updated RC11 timetable and bootstrap from audited snapshot")
+          PY
+      - name: Preserve Google Search Console ownership verification
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for file in google*.html; do
+            [[ "$file" =~ ^google[0-9a-f]+\.html$ ]]
+            install -m 0644 "$file" "_site/$file"
+            cmp "$file" "_site/$file"
+          done
+      - name: Verify final website distribution
+        run: python3 tools/verify_distribution_assets.py --self-test _site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+  deploy:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
