@@ -4,7 +4,7 @@ name: Deploy approved MRT Spotter web release
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/deploy-web.yml', 'tools/verify_distribution_assets.py', 'google*.html']
+    paths: ['.github/workflows/deploy-web.yml', 'tools/verify_distribution_assets.py', 'google*.html', 'migration/**', 'tools/web-migration.test.cjs']
   schedule:
     - cron: '47 * * * *'
     - cron: '17,32,57 * 5,6,25,26 12 *'
@@ -105,6 +105,15 @@ jobs:
             install -m 0644 "$file" "_site/$file"
             cmp "$file" "_site/$file"
           done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Test and install browser migration helper
+        run: |
+          set -euo pipefail
+          node --test tools/web-migration.test.cjs
+          mkdir -p _site/migration
+          install -m 0644 migration/index.html migration/transfer.js _site/migration/
       - name: Verify final website distribution
         run: python3 tools/verify_distribution_assets.py --self-test _site
       - uses: actions/configure-pages@v5
