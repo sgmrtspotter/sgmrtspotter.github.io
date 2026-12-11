@@ -75,8 +75,16 @@ jobs:
               raise SystemExit(0)
           new=json.loads(p.read_text())
           old=json.loads(dst.read_text())
-          if not new.get("services") or not set(old.get("lines",{})) <= set(new.get("lines",{})) or new.get("feed",{}).get("built","") < old.get("feed",{}).get("built",""):
-              print("::warning::Snapshot not compatible; keeping released timetable")
+          reasons = []
+          if not new.get("services"):
+              reasons.append("missing service calendar")
+          missing = set(old.get("lines",{})) - set(new.get("lines",{}))
+          if missing:
+              reasons.append("missing required line coverage (" + str(len(missing)) + " lines)")
+          if new.get("feed",{}).get("built","") < old.get("feed",{}).get("built",""):
+              reasons.append("snapshot predates released timetable")
+          if reasons:
+              print("::warning::Snapshot rejected: " + "; ".join(reasons) + "; keeping released timetable")
               raise SystemExit(0)
           prefix="window.MRT_WEB_DATA="
           raw=boot.read_text()
