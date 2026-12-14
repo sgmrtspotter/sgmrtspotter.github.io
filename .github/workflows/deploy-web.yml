@@ -34,7 +34,15 @@ jobs:
           mkdir -p _site /tmp/mrt-snapshot
           (
             export GH_TOKEN="$RELEASE_TOKEN"
-            PUBLIC_REPO=$(curl --fail --silent --show-error --retry 2 --max-time 20 https://api.github.com/repositories/1446473140 | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("id")==1446473140 and d.get("private") is False and d.get("full_name") in ("dannyiswandyy/Mrt-app","sgmrtspotter/Mrt-app"); print(d["full_name"])')
+            # The public identity endpoint can hit shared anonymous rate limits.
+            # Prefer the existing scoped workflow credential; public-only fallback
+            # remains fail-closed if neither request can establish the pinned ID.
+            IDENTITY_FILE=$(mktemp)
+            trap 'rm -f "$IDENTITY_FILE"' EXIT
+            if ! timeout 25s gh api repositories/1446473140 > "$IDENTITY_FILE"; then
+              curl --fail --silent --show-error --retry 2 --max-time 20 https://api.github.com/repositories/1446473140 -o "$IDENTITY_FILE"
+            fi
+            PUBLIC_REPO=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("id")==1446473140 and d.get("private") is False and d.get("full_name") in ("dannyiswandyy/Mrt-app","sgmrtspotter/Mrt-app"); print(d["full_name"])' "$IDENTITY_FILE")
             for asset in web-rc11.tar.gz checksums.sha256 version.json; do
               curl --fail --silent --show-error --location --retry 3 "https://github.com/$PUBLIC_REPO/releases/download/latest/$asset" -o "$asset"
             done
